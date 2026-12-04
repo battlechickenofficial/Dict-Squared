@@ -89,6 +89,24 @@ api.onKey((k) => {
   onKey({ key, ctrlKey: !!k.ctrl, shiftKey: !!k.shift, altKey: false, metaKey: false, target: el, preventDefault() {} });
 });
 
+// While the game keeps focus, the app feeds each mouse press into the page, and Windows sometimes
+// delivers the same press as well: drop that second copy (a double click's second press has a
+// different click count, so it still counts).
+const lastPress = {};
+for (const type of ['pointerdown', 'mousedown']) {
+  window.addEventListener(type, (e) => {
+    if (document.hasFocus()) return;
+    const l = lastPress[type], now = performance.now();
+    // the two copies arrive within a few ms; even fast double clicks are far further apart
+    if (l && l.button === e.button && l.detail === e.detail && now - l.at < 60 && Math.abs(l.x - e.clientX) < 4 && Math.abs(l.y - e.clientY) < 4) {
+      e.stopImmediatePropagation();
+      e.preventDefault();
+      return;
+    }
+    lastPress[type] = { button: e.button, detail: e.detail, at: now, x: e.clientX, y: e.clientY };
+  }, true);
+}
+
 window.addEventListener('mousedown', (e) => { if (store.open && isTextField(e.target)) takeFocus(e.target); }, true);
 
 function onKey(e) {

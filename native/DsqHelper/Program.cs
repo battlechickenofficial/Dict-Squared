@@ -82,6 +82,7 @@ static class Program
             case "cursor": return Win.CursorState();
             case "unclip": return Win.Unclip();
             case "hid": return new JsonObject { ["switch"] = SwitchHid.Info() };
+            case "mousehook": return MouseHook.Set(r);
             case "focus": return Win.Focus(r["hwnd"]!.GetValue<long>());
             case "langs":
                 var a = new JsonArray();

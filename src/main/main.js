@@ -386,6 +386,7 @@ async function openOverlay(mode, payload = {}) {
       win.showInactive();
       if (!OFFSCREEN) win.moveTop();
       setNavKeys(true);
+      setMouseHook(true);
       watchCursor(true);
     } else if (!wasOpen) {
       win.setFocusable(true);
@@ -457,12 +458,53 @@ function watchCursor(on) {
   cursorTimer = setInterval(check, 400);
 }
 
+// ------------------------------------------------------------------ mouse while the game keeps focus
+// The unfocused overlay gets mouse moves but no clicks or wheel (Chromium drops them so the window
+// can't be activated). The helper watches the mouse and reports those; they are fed into the page.
+const mouse = { on: false, last: null };
+
+function setMouseHook(on) {
+  if (on === mouse.on || OFFSCREEN) return;
+  mouse.on = on;
+  const r = on ? screen.dipToScreenRect(null, win.getBounds()) : null;
+  const args = on ? { on, x: r.x, y: r.y, w: r.width, h: r.height } : { on };
+  helper.call('mousehook', args, 2000).catch(() => { mouse.on = false; });
+}
+
+function onHookMouse(m) {
+  if (!ov.open || ov.focused || !win || win.isDestroyed()) return;
+  const p = screen.screenToDipPoint({ x: m.x, y: m.y });
+  const b = win.getBounds();
+  const x = Math.round(p.x - b.x), y = Math.round(p.y - b.y);
+  const wc = win.webContents;
+  if (m.t === 'wheel' || m.t === 'hwheel') {
+    const d = m.d || 0;
+    wc.sendInputEvent({ type: 'mouseWheel', x, y, deltaX: m.t === 'hwheel' ? -d : 0, deltaY: m.t === 'wheel' ? d : 0, canScroll: true });
+    return;
+  }
+  const held = [];
+  if (m.held & 1) held.push('leftButtonDown');
+  if (m.held & 2) held.push('rightButtonDown');
+  if (m.held & 4) held.push('middleButtonDown');
+  if (m.t === 'move') { wc.sendInputEvent({ type: 'mouseMove', x, y, modifiers: held }); return; }
+  // presses and releases are fed in; Windows sometimes also hands the page the press itself, and
+  // the page drops that copy (see app.js)
+  if (m.t === 'down') {
+    const l = mouse.last;
+    let n = 1;
+    if (l && l.b === m.b && Date.now() - l.at < 450 && Math.abs(l.x - x) < 5 && Math.abs(l.y - y) < 5) n = Math.min(3, l.n + 1);
+    mouse.last = { b: m.b, at: Date.now(), x, y, n };
+  }
+  wc.sendInputEvent({ type: m.t === 'down' ? 'mouseDown' : 'mouseUp', x, y, button: m.b, clickCount: mouse.last?.n || 1, modifiers: held });
+}
+
 /** Back to the reader from a panel that took focus: let the game have it again so it runs. */
 function giveFocusBack() {
   if (!ov.focused || !settings.get('keepGameFocus') || !win || win.isDestroyed()) return;
   ov.focused = false;
   win.setFocusable(false);
   setNavKeys(true);
+  setMouseHook(true);
   watchCursor(true);
   if (!OFFSCREEN && ov.prevHwnd) helper.call('focus', { hwnd: ov.prevHwnd }, 1500).catch(() => {});
 }
@@ -472,6 +514,7 @@ function focusOverlay() {
   if (!ov.open || ov.focused || !win || win.isDestroyed()) return;
   watchCursor(false);
   setNavKeys(false);
+  setMouseHook(false);
   ov.focused = true;
   win.setFocusable(true);
   if (OFFSCREEN) return;
@@ -483,6 +526,7 @@ function closeOverlay() {
   if (!ov.open) return;
   setLive(false);
   setNavKeys(false);
+  setMouseHook(false);
   watchCursor(false);
   ov.open = false;
   ov.mode = 'hidden';
@@ -725,6 +769,8 @@ app.whenReady().then(() => {
   const hk = input.applyHotkeys();
   input.applyController();
   input.on('action', (a) => onAction(a));
+  helper.on('mouse', (m) => onHookMouse(m));
+  helper.on('restarted', () => { if (mouse.on) { mouse.on = false; setMouseHook(true); } });
   input.on('nav', (n) => { if (ov.open) sendToRenderer('input:nav', n); else if (appWin && appWin.isFocused()) appWin.webContents.send('input:nav', n); });
   input.on('axes', (m) => { if (ov.open) sendToRenderer('input:axes', m); });
   input.on('padStatus', (s) => { padsConnected[s.pad] = s.connected; sendAll('input:pad', s); });
