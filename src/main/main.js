@@ -443,6 +443,7 @@ function watchCursor(on) {
   if (!on || OFFSCREEN) return;
   const check = async () => {
     if (!ov.open || ov.focused) return watchCursor(false);
+    if (ov.mode === 'reader') return; // the reader never takes focus: the game must keep running
     try {
       const c = await helper.call('cursor', {}, 1000);
       if (c.locked && ov.open && !ov.focused) {
@@ -454,6 +455,16 @@ function watchCursor(on) {
   };
   check();
   cursorTimer = setInterval(check, 400);
+}
+
+/** Back to the reader from a panel that took focus: let the game have it again so it runs. */
+function giveFocusBack() {
+  if (!ov.focused || !settings.get('keepGameFocus') || !win || win.isDestroyed()) return;
+  ov.focused = false;
+  win.setFocusable(false);
+  setNavKeys(true);
+  watchCursor(true);
+  if (!OFFSCREEN && ov.prevHwnd) helper.call('focus', { hwnd: ov.prevHwnd }, 1500).catch(() => {});
 }
 
 /** The user wants to type in the overlay: take focus from the game for real. */
@@ -570,7 +581,9 @@ function registerIpc() {
   // the renderer says when the reader is (or stops being) the view in front
   handle('reader:live', (on) => {
     if (on && ov.open && ov.mode !== 'screenText') ov.mode = 'reader';
+    else if (!on && ov.open && ov.mode === 'reader') ov.mode = 'dashboard'; // a panel opened over the reader
     setLive(on && ov.open && ov.mode === 'reader');
+    if (on && ov.open) giveFocusBack();
   });
   handle('overlay:focus', () => focusOverlay());
   handle('input:pads', () => ({ ...padsConnected }));

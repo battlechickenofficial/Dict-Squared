@@ -75,6 +75,7 @@ static class Program
             case "fg": return Win.Foreground();
             case "cursor": return Win.CursorState();
             case "unclip": return Win.Unclip();
+            case "hid": return new JsonObject { ["switch"] = SwitchHid.Info() };
             case "focus": return Win.Focus(r["hwnd"]!.GetValue<long>());
             case "langs":
                 var a = new JsonArray();
@@ -389,7 +390,7 @@ static class Gamepad
     }
     [DllImport("winmm.dll")] static extern int joyGetPosEx(int id, ref JoyInfoEx info);
     [DllImport("winmm.dll", CharSet = CharSet.Unicode)] static extern int joyGetDevCapsW(int id, out JoyCaps caps, int size);
-    const int JoyMax = 16, JoyBase = 4; // joystick n is reported as pad JoyBase + n
+    const int HidBase = 4, JoyMax = 16, JoyBase = HidBase + SwitchHid.Max; // pads: XInput 0-3, Switch HID 4-7, joystick API after
     const int JOY_RETURNALL = 0xFF, JOYCAPS_HASZ = 1, JOYCAPS_HASR = 2, JOYCAPS_HASU = 4, JOYCAPS_HASV = 8;
 
     // button bit -> name, by maker. Names follow the labels on the pad (Nintendo A = A = confirm).
@@ -411,6 +412,7 @@ static class Gamepad
         }
         var caps = joyCaps[id]!.Value;
         if (caps.Mid == 0x045E) return 1167; // Microsoft: an Xbox pad, already read through XInput
+        if (caps.Mid == 0x057E && SwitchHid.Active) return 1167; // Nintendo: read straight from HID
         var names = caps.Mid == 0x057E ? NintendoButtons : caps.Mid == 0x054C ? SonyButtons : GenericButtons;
         ushort b = 0;
         byte lt = 0, rt = 0;
@@ -458,6 +460,7 @@ static class Gamepad
     public static void Configure(bool enabled, bool wantAnalog)
     {
         analog = wantAnalog;
+        if (enabled) SwitchHid.Start(); else SwitchHid.Stop();
         if (enabled && !running)
         {
             running = true;
@@ -514,7 +517,15 @@ static class Gamepad
             {
                 // probing disconnected pads is slow, so only every ~second
                 if (!connected[i] && tick % 60 != 0) continue;
-                int rc = i < JoyBase ? Get(i, out var s) : GetJoy(i - JoyBase, out s);
+                XState s;
+                int rc;
+                if (i < HidBase) rc = Get(i, out s);
+                else if (i < JoyBase)
+                {
+                    s = default;
+                    rc = SwitchHid.Get(i - HidBase, out s.Buttons, out s.LT, out s.RT, out s.LX, out s.LY, out s.RX, out s.RY);
+                }
+                else rc = GetJoy(i - JoyBase, out s);
                 bool now = rc == 0;
                 if (now != connected[i])
                 {
