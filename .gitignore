@@ -1,0 +1,7 @@
+node_modules/
+_data/
+dist/
+native/*/bin/
+native/*/obj/
+native/out/
+*.log

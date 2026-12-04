@@ -1,0 +1,531 @@
+'use strict';
+// DictSquared main process: tray app + one transparent, always-on-top overlay window that hosts
+// the dashboard, the screen reader and the mini dashboard.
+const { app, BrowserWindow, Tray, Menu, ipcMain, screen, clipboard, shell, dialog, protocol, net, nativeImage, nativeTheme } = require('electron');
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+const { pathToFileURL } = require('url');
+
+const { Settings } = require('./settings');
+const { Helper } = require('./helper');
+const { Input } = require('./input');
+const { Dictionary } = require('./dict/dictionary');
+const { Handwriting } = require('./handwriting');
+const { buildReaderData, joinText } = require('./reader');
+const { Translator } = require('./translate');
+const { AI } = require('./ai');
+const { Kotoba } = require('./kotoba');
+const { History } = require('./history');
+
+// ------------------------------------------------------------------------------------------------
+// Paths
+// ------------------------------------------------------------------------------------------------
+const ROOT = app.getAppPath();
+const PACKED = app.isPackaged;
+const RES = PACKED ? process.resourcesPath : ROOT;
+// big files (models, dictionary in dev) live next to the app in dev, in userData when installed
+const STORAGE = PACKED ? app.getPath('userData') : path.join(ROOT, '_data');
+const USER = app.getPath('userData');
+const CAPTURE_DIR = path.join(os.tmpdir(), 'dictsquared');
+const BG_DIR = path.join(USER, 'backgrounds');
+const HELPER_EXE = PACKED ? path.join(RES, 'native', 'DsqHelper.exe') : path.join(ROOT, 'native', 'out', 'DsqHelper.exe');
+
+protocol.registerSchemesAsPrivileged([{ scheme: 'dsq', privileges: { standard: true, secure: true, supportFetchAPI: true, stream: true } }]);
+
+if (!app.requestSingleInstanceLock()) { app.quit(); process.exit(0); }
+
+const settings = new Settings(path.join(USER, 'settings.json'));
+const helper = new Helper(HELPER_EXE);
+const input = new Input(settings, helper);
+const history = new History(path.join(USER, 'history.json'), settings);
+let dict = null;
+let dictError = '';
+const ai = new AI(settings, () => dict);
+const translator = new Translator(path.join(STORAGE, 'models'), settings, ai);
+const kotoba = new Kotoba(settings);
+
+let win = null;      // the transparent full-screen overlay
+let appWin = null;   // the normal application window (dashboard as a regular app)
+let tray = null;
+let quitting = false;
+
+// overlay state
+const ov = {
+  open: false,
+  mode: 'hidden',        // 'dashboard' | 'reader' | 'screenText'
+  display: null,
+  prevHwnd: 0,
+  reader: null,          // last OCR result (lines, tokens …)
+  capture: '',           // dsq:// url of the frozen frame
+  busy: false,
+  hideTimer: null,
+};
+
+function dictDir() {
+  const d = settings.get('dictDir');
+  if (d) return d;
+  return PACKED ? path.join(RES, 'data') : path.join(ROOT, '_data', 'out');
+}
+
+function openDict() {
+  try { dict?.close(); } catch {}
+  dict = null;
+  const dir = dictDir();
+  const f = path.join(dir, 'dict.db');
+  if (!fs.existsSync(f)) { dictError = `Dictionary not found in ${dir}. Run "npm run build:data" or set the folder in Settings → Dictionary.`; return; }
+  try {
+    dict = new Dictionary(f, settings.get('includeNames') ? path.join(dir, 'names.db') : null);
+    dictError = '';
+  } catch (e) { dictError = 'Could not open the dictionary: ' + e.message; }
+}
+
+// ------------------------------------------------------------------------------------------------
+// Overlay window
+// ------------------------------------------------------------------------------------------------
+function createWindow() {
+  win = new BrowserWindow({
+    show: false,
+    frame: false,
+    transparent: true,
+    backgroundColor: '#00000000',
+    resizable: false,
+    movable: false,
+    minimizable: false,
+    maximizable: false,
+    fullscreenable: false,
+    skipTaskbar: true,
+    hasShadow: false,
+    title: 'DictSquared',
+    icon: path.join(ROOT, 'assets', 'icon.png'),
+    webPreferences: {
+      preload: path.join(__dirname, '..', 'preload.js'),
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: false,
+      backgroundThrottling: false,
+      spellcheck: false,
+    },
+  });
+  win.setAlwaysOnTop(true, 'screen-saver');
+  win.setContentProtection(!!settings.get('hideFromCapture'));
+  win.loadFile(path.join(ROOT, 'src', 'renderer', 'index.html'));
+  win.on('close', (e) => { if (!quitting) { e.preventDefault(); closeOverlay(); } });
+  win.webContents.on('before-input-event', (e, inp) => {
+    if (inp.type === 'keyDown' && inp.key === 'F12' && !PACKED) win.webContents.openDevTools({ mode: 'detach' });
+  });
+  win.webContents.setWindowOpenHandler(({ url }) => { if (/^https?:/.test(url)) shell.openExternal(url); return { action: 'deny' }; });
+}
+
+function pickDisplay(fg) {
+  const mode = settings.get('overlayDisplay');
+  if (mode === 'primary') return screen.getPrimaryDisplay();
+  if (mode === 'foreground' && fg && fg.w > 0) {
+    const r = screen.screenToDipRect(null, { x: fg.x, y: fg.y, width: fg.w, height: fg.h });
+    return screen.getDisplayMatching(r);
+  }
+  return screen.getDisplayNearestPoint(screen.getCursorScreenPoint());
+}
+
+function sendToRenderer(ch, data) { if (win && !win.isDestroyed()) win.webContents.send(ch, data); }
+/** Sends to both the overlay and the app window. */
+function sendAll(ch, data) {
+  for (const w of [win, appWin]) if (w && !w.isDestroyed()) w.webContents.send(ch, data);
+}
+const isApp = (wc) => !!(appWin && !appWin.isDestroyed() && wc === appWin.webContents);
+
+// ------------------------------------------------------------------------------------------------
+// App window: the dashboard as an ordinary, resizable window with a taskbar entry
+// ------------------------------------------------------------------------------------------------
+const THEME_BG = { midnight: '#12141c', sakura: '#fff5f7', matcha: '#141913', neon: '#0a0a12', washi: '#f3ede1', sunset: '#1c1220', amoled: '#000000' };
+const LIGHT_THEMES = new Set(['sakura', 'washi']);
+function syncNativeTheme() {
+  nativeTheme.themeSource = LIGHT_THEMES.has(settings.get('theme')) ? 'light' : 'dark';
+}
+
+function createAppWindow() {
+  const saved = settings.get('appBounds');
+  const area = screen.getPrimaryDisplay().workArea;
+  const b = saved && saved.width ? saved : { width: Math.round(area.width * 0.7), height: Math.round(area.height * 0.78) };
+  syncNativeTheme();
+  appWin = new BrowserWindow({
+    ...b,
+    minWidth: 760, minHeight: 520,
+    show: false,
+    title: 'DictSquared',
+    backgroundColor: THEME_BG[settings.get('theme')] || '#11131a',
+    autoHideMenuBar: true,
+    icon: path.join(ROOT, 'assets', 'icon.png'),
+    webPreferences: {
+      preload: path.join(__dirname, '..', 'preload.js'),
+      contextIsolation: true, nodeIntegration: false, sandbox: false, spellcheck: false,
+    },
+  });
+  if (!saved || !saved.width) appWin.center();
+  if (saved && saved.maximized) appWin.maximize();
+  appWin.setMenu(null);
+  appWin.loadFile(path.join(ROOT, 'src', 'renderer', 'index.html'), { query: { app: '1' } });
+  let t = null;
+  const remember = () => {
+    clearTimeout(t);
+    t = setTimeout(() => {
+      if (OFFSCREEN || !appWin || appWin.isDestroyed() || appWin.isMinimized()) return;
+      settings.patch({ appBounds: { ...(appWin.isMaximized() ? settings.get('appBounds') || {} : appWin.getBounds()), maximized: appWin.isMaximized() } });
+    }, 600);
+  };
+  appWin.on('resize', remember);
+  appWin.on('move', remember);
+  // closing the window keeps DictSquared running in the tray
+  appWin.on('close', (e) => { if (!quitting) { e.preventDefault(); appWin.hide(); } });
+  appWin.on('focus', () => input.setAppFocused(true));
+  appWin.on('blur', () => input.setAppFocused(false));
+  appWin.on('hide', () => input.setAppFocused(false));
+  appWin.webContents.on('before-input-event', (e, inp) => {
+    if (inp.type === 'keyDown' && inp.key === 'F12' && !PACKED) appWin.webContents.openDevTools({ mode: 'detach' });
+  });
+  appWin.webContents.setWindowOpenHandler(({ url }) => { if (/^https?:/.test(url)) shell.openExternal(url); return { action: 'deny' }; });
+  return new Promise((r) => appWin.webContents.once('did-finish-load', r));
+}
+
+async function showApp(tool) {
+  if (ov.open) { ov.prevHwnd = 0; closeOverlay(); } // don't hand focus back to the game
+  if (!appWin || appWin.isDestroyed()) await createAppWindow();
+  if (tool) appWin.webContents.send('app:show', { tool });
+  if (OFFSCREEN) { appWin.setPosition(-30000, 0); appWin.showInactive(); return; }
+  if (appWin.isMinimized()) appWin.restore();
+  appWin.show();
+  appWin.focus();
+}
+
+/** Hides the app window first so screen capture/OCR sees the game, not DictSquared. */
+async function overlayFromApp(mode, payload) {
+  if (appWin && !appWin.isDestroyed() && appWin.isVisible()) { appWin.hide(); await delay(220); }
+  return openOverlay(mode, { ...payload, rescan: payload?.rescan !== false || mode !== 'dashboard' });
+}
+
+function nativeHandle() {
+  const b = win.getNativeWindowHandle();
+  return b.length >= 8 ? Number(b.readBigUInt64LE(0)) : b.readUInt32LE(0);
+}
+
+async function foreground() {
+  try { return await helper.call('fg', {}, 1500); } catch { return null; }
+}
+
+/** Captures (and optionally OCRs) the display. Returns { reader, capture }. */
+async function grab(display, withOcr) {
+  const phys = screen.dipToScreenRect(null, display.bounds);
+  fs.mkdirSync(CAPTURE_DIR, { recursive: true });
+  const name = `frame-${Date.now()}.jpg`;
+  const savePath = path.join(CAPTURE_DIR, name);
+  // remove older frames
+  for (const f of fs.readdirSync(CAPTURE_DIR)) if (f !== name && f.startsWith('frame-')) fs.rm(path.join(CAPTURE_DIR, f), () => {});
+  const scale = phys.width / display.bounds.width;
+  const args = { x: phys.x, y: phys.y, w: phys.width, h: phys.height, savePath };
+  if (!withOcr) {
+    await helper.call('capture', args, 8000);
+    return { capture: 'dsq://capture/' + name, reader: null };
+  }
+  const res = await helper.call('ocr', { ...args, lang: settings.get('ocrLanguage'), scale: settings.get('ocrScale') }, 30000);
+  const reader = buildReaderData(res, dict, scale);
+  reader.ms = res.ms;
+  return { capture: 'dsq://capture/' + name, reader };
+}
+
+async function openOverlay(mode, payload = {}) {
+  log('openOverlay', mode, JSON.stringify(payload), 'busy=' + ov.busy);
+  if (ov.busy) return;
+  ov.busy = true;
+  clearTimeout(ov.hideTimer);
+  try {
+    const wasOpen = ov.open;
+    if (!wasOpen) {
+      const fg = await foreground();
+      ov.prevHwnd = fg && fg.hwnd ? fg.hwnd : 0;
+      ov.display = pickDisplay(fg);
+    }
+    const needOcr = mode === 'reader' || mode === 'screenText';
+    const backdrop = settings.get('backdrop');
+    const wantFrame = needOcr || backdrop === 'blur';
+    let grabbed = { capture: ov.capture, reader: ov.reader };
+    let error = '';
+    if (wantFrame && (!wasOpen || needOcr && payload.rescan) || needOcr && !ov.reader) {
+      if (wasOpen) { win.setOpacity(0); await delay(70); }
+      try {
+        sendToRenderer('overlay:busy', { mode });
+        grabbed = await grab(ov.display, needOcr);
+      } catch (e) {
+        error = e.message;
+        grabbed = { capture: '', reader: needOcr ? { lines: [], text: '' } : null };
+      } finally { if (wasOpen) win.setOpacity(1); }
+      if (grabbed.reader) ov.reader = grabbed.reader;
+      ov.capture = grabbed.capture;
+    }
+    ov.mode = mode;
+    ov.open = true;
+    input.setOverlayOpen(true);
+    if (!wasOpen) {
+      const b = ov.display.bounds;
+      win.setBounds(OFFSCREEN ? { ...b, x: -30000, y: 0 } : b);
+      win.setContentProtection(!!settings.get('hideFromCapture'));
+    }
+    sendToRenderer('overlay:open', {
+      mode, wasOpen, payload, error,
+      capture: ov.capture,
+      reader: needOcr ? ov.reader : null,
+      display: { width: ov.display.bounds.width, height: ov.display.bounds.height, scale: ov.display.scaleFactor },
+    });
+    log('showing on display', JSON.stringify(ov.display.bounds), 'error=' + error);
+    if (!wasOpen && OFFSCREEN) win.showInactive();
+    else if (!wasOpen) {
+      win.show();
+      win.focus();
+      win.moveTop();
+      // windows only lets the foreground app steal focus: ask the helper to force it
+      helper.call('focus', { hwnd: nativeHandle() }, 1500).catch(() => {});
+    }
+  } catch (e) { log('openOverlay failed', e.stack); } finally { ov.busy = false; }
+}
+
+function closeOverlay() {
+  if (!ov.open) return;
+  ov.open = false;
+  ov.mode = 'hidden';
+  input.setOverlayOpen(false);
+  sendToRenderer('overlay:close', {});
+  // the renderer animates out and calls overlay:closed; hide anyway if it doesn't
+  ov.hideTimer = setTimeout(hideNow, 1200);
+}
+
+function hideNow() {
+  clearTimeout(ov.hideTimer);
+  if (ov.open || !win || win.isDestroyed()) return;
+  if (OFFSCREEN) return;
+  win.hide();
+  if (settings.get('restoreFocus') && ov.prevHwnd) helper.call('focus', { hwnd: ov.prevHwnd }, 1500).catch(() => {});
+}
+
+function onAction(action) {
+  if (action === 'hide') return closeOverlay();
+  const mode = action === 'screenText' ? 'screenText' : action === 'reader' ? 'reader' : 'dashboard';
+  if (ov.open && ov.mode === mode) return closeOverlay();
+  openOverlay(mode, { rescan: mode !== 'dashboard' });
+}
+
+// dev testing: keep the overlay painting but off-screen (DSQ_OFFSCREEN=1)
+const OFFSCREEN = !PACKED && process.env.DSQ_OFFSCREEN === '1';
+const log = (...a) => { if (!PACKED) console.log('[dsq]', ...a); };
+const delay = (ms) => new Promise((r) => setTimeout(r, ms));
+
+// ------------------------------------------------------------------------------------------------
+// Tray
+// ------------------------------------------------------------------------------------------------
+function trayIcon() {
+  const p = path.join(ROOT, 'assets', 'tray.png');
+  return fs.existsSync(p) ? nativeImage.createFromPath(p) : nativeImage.createEmpty();
+}
+
+function buildTray() {
+  if (!tray) {
+    tray = new Tray(trayIcon());
+    tray.setToolTip('DictSquared 辞書²');
+    tray.on('click', () => showApp());
+  }
+  const hk = settings.get('hotkeys');
+  const label = (s, k) => (k ? `${s}\t${k}` : s);
+  tray.setContextMenu(Menu.buildFromTemplate([
+    { label: 'Open DictSquared  アプリを開く', click: () => showApp() },
+    { label: label('Overlay dashboard  オーバーレイ', hk.dashboard), click: () => openOverlay('dashboard') },
+    { label: label('Screen reader  画面読み', hk.reader), click: () => setTimeout(() => openOverlay('reader', { rescan: true }), 250) },
+    { label: label('Screen text  画面テキスト', hk.screenText), click: () => setTimeout(() => openOverlay('screenText', { rescan: true }), 250) },
+    { type: 'separator' },
+    { label: 'Settings  設定', click: () => showApp('settings') },
+    { type: 'separator' },
+    { label: 'Quit DictSquared', click: () => { quitting = true; app.quit(); } },
+  ]));
+}
+
+// ------------------------------------------------------------------------------------------------
+// IPC
+// ------------------------------------------------------------------------------------------------
+function handle(ch, fn) {
+  ipcMain.handle(ch, async (_e, ...args) => {
+    try { return { ok: true, value: await fn.apply({ sender: _e.sender, fromApp: isApp(_e.sender) }, args) }; }
+    catch (e) { return { ok: false, error: e.message || String(e) }; }
+  });
+}
+
+let hw = null;
+function handwriting() {
+  const dir = path.join(dictDir(), 'handwriting');
+  if (!hw || hw.dir !== dir) hw = new Handwriting(dir);
+  return hw;
+}
+
+function needDict() { if (!dict) throw new Error(dictError || 'Dictionary not loaded'); return dict; }
+
+function registerIpc() {
+  // ---- app / settings
+  handle('app:info', () => ({
+    version: app.getVersion(), electron: process.versions.electron, packed: PACKED,
+    dictDir: dictDir(), dictError, dictMeta: dict ? dict.meta() : null,
+    storage: STORAGE, user: USER, helper: helper.available(),
+    hotkeys: { registered: input.registered, failed: input.failed },
+  }));
+  handle('settings:get', () => settings.all());
+  handle('settings:patch', (p) => { settings.patch(p); return settings.all(); });
+  handle('settings:reset', (keys) => { settings.reset(keys); return settings.all(); });
+
+  // ---- overlay
+  handle('overlay:close', function () { if (this.fromApp) appWin.hide(); else closeOverlay(); });
+  handle('app:open', (tool) => showApp(tool));
+  handle('overlay:closed', () => hideNow());
+  handle('overlay:mode', function (mode, payload) { return this.fromApp ? overlayFromApp(mode, payload || {}) : openOverlay(mode, payload || {}); });
+  handle('overlay:state', () => ({ open: ov.open, mode: ov.mode }));
+  handle('reader:text', (join) => (ov.reader ? (join === false ? ov.reader.lines.map((l) => l.text).join('\n') : joinText(ov.reader.lines, settings.get('readerJoinLines'))) : ''));
+
+  // ---- dictionary
+  handle('dict:search', (q, opts) => {
+    const d = needDict();
+    const r = d.search(q, { includeNames: settings.get('includeNames'), sentenceCount: settings.get('sentenceCount'), ...(opts || {}) });
+    if (!opts?.offset && settings.get('historyEnabled') && q.trim()) history.addSearch(q.trim());
+    return r;
+  });
+  handle('dict:entry', (id) => needDict().entry(id));
+  handle('dict:entries', (ids) => needDict().entries(ids));
+  handle('dict:sentences', (id, offset) => needDict().sentencesForEntry(id, offset || 0, 10));
+  handle('dict:kanji', (c) => needDict().kanji(c));
+  handle('dict:radicals', () => needDict().radicals());
+  handle('dict:radicalSearch', (sel) => needDict().radicalSearch(Array.isArray(sel) ? sel : []));
+  handle('hw:recognize', (strokes) => handwriting().recognize(strokes, 20));
+  handle('hw:available', () => handwriting().available());
+  handle('dict:wordsWithKanji', (c) => needDict().wordsWithKanji(c, 20));
+  handle('dict:tokenize', (text) => needDict().tokenize(text));
+  handle('dict:tags', () => {
+    const d = needDict();
+    const out = {};
+    for (const k of Object.keys(d.tagDescriptions)) out[k] = d.describeTag(k);
+    return out;
+  });
+  handle('dict:lookupWord', (word) => {
+    // best single entry for a word (used when the reader popup opens on a token with no id)
+    const d = needDict();
+    const m = d.longestMatch(word, 0, 20);
+    return m && m.surface.length === word.length ? m.entry : (d.search(word, { limit: 1, includeNames: false, sentenceCount: 0 }).words[0]?.entry || null);
+  });
+
+  // ---- history
+  handle('history:get', () => history.all());
+  handle('history:addWord', (w) => history.addWord(w));
+  handle('history:clear', (what) => history.clear(what));
+
+  // ---- translator
+  handle('translate:status', () => translator.status());
+  handle('translate:run', (text, opts) => translator.translate(text, opts || {}));
+  handle('translate:cancel', () => translator.cancel());
+  handle('translate:download', (engine) => translator.download(engine, (p) => sendAll('translate:progress', p)));
+
+  // ---- AI
+  handle('ai:status', () => ai.status());
+  handle('ai:chat', function (jobId, messages, mode) { const wc = this.sender; return ai.chat(jobId, messages, mode, (text) => { if (!wc.isDestroyed()) wc.send('ai:chunk', { jobId, text }); }); });
+  handle('ai:stop', (jobId) => ai.stop(jobId));
+  handle('ai:pull', (model) => ai.pull(model, (p) => sendAll('ai:pullProgress', p)));
+  handle('ai:defaultPrompt', () => require('./settings').DEFAULT_SYSTEM_PROMPT);
+
+  // ---- Kotoba
+  handle('kotoba:state', () => kotoba.state());
+  handle('kotoba:login', async function () { const ok = await kotoba.login(this.fromApp ? appWin : win); return { ok, ...kotoba.state() }; });
+  handle('kotoba:logout', () => { kotoba.signOut(); return kotoba.state(); });
+  handle('kotoba:myDecks', () => kotoba.fetchMyDecks());
+  handle('kotoba:addDeck', (d) => { kotoba.addDeck(d); return kotoba.state(); });
+  handle('kotoba:addByLink', async (t) => { await kotoba.addByLink(t); return kotoba.state(); });
+  handle('kotoba:removeDeck', (id) => { kotoba.removeDeck(id); return kotoba.state(); });
+  handle('kotoba:setActive', (id) => { kotoba.setActive(id); return kotoba.state(); });
+  handle('kotoba:contains', (q, fresh) => kotoba.contains(q, fresh));
+  handle('kotoba:toggle', async (entryId, isIn) => {
+    const e = needDict().entry(entryId);
+    if (!e) throw new Error('Entry not found');
+    const card = Kotoba.cardFor(e);
+    if (settings.get('historyEnabled')) history.addWord({ word: e.word, reading: e.reading, id: e.id });
+    return isIn ? kotoba.removeCard(card.question) : kotoba.addCard(card);
+  });
+
+  // ---- system
+  handle('sys:copy', (t) => { clipboard.writeText(String(t ?? '')); return true; });
+  handle('sys:paste', () => clipboard.readText());
+  handle('sys:openExternal', (url) => { if (/^https?:\/\//.test(url)) shell.openExternal(url); });
+  handle('sys:openPath', (p) => shell.openPath(p));
+  handle('sys:pickImage', async (slot) => {
+    const r = await dialog.showOpenDialog(BrowserWindow.getFocusedWindow() || win, { title: 'Choose a background image', properties: ['openFile'], filters: [{ name: 'Images', extensions: ['png', 'jpg', 'jpeg', 'webp', 'gif', 'bmp'] }] });
+    if (r.canceled || !r.filePaths[0]) return null;
+    fs.mkdirSync(BG_DIR, { recursive: true });
+    const name = `${slot}-${Date.now()}${path.extname(r.filePaths[0]).toLowerCase()}`;
+    fs.copyFileSync(r.filePaths[0], path.join(BG_DIR, name));
+    const old = settings.get('backgrounds')[slot];
+    if (old) fs.rm(path.join(BG_DIR, old), () => {});
+    settings.patch({ backgrounds: { [slot]: name } });
+    return name;
+  });
+  handle('sys:clearImage', (slot) => {
+    const old = settings.get('backgrounds')[slot];
+    if (old) fs.rm(path.join(BG_DIR, old), () => {});
+    settings.patch({ backgrounds: { [slot]: '' } });
+  });
+  handle('sys:pickFolder', async () => {
+    const r = await dialog.showOpenDialog(BrowserWindow.getFocusedWindow() || win, { properties: ['openDirectory'] });
+    return r.canceled ? null : r.filePaths[0];
+  });
+  handle('sys:suspendHotkeys', () => input.suspendHotkeys());
+  handle('sys:resumeHotkeys', () => input.applyHotkeys());
+  handle('sys:captureCombo', () => input.captureCombo());
+  handle('sys:ocrLangs', async () => (await helper.call('langs')).langs);
+  handle('sys:quit', () => { quitting = true; app.quit(); });
+}
+
+// ------------------------------------------------------------------------------------------------
+// Settings side effects
+// ------------------------------------------------------------------------------------------------
+settings.on('change', (p) => {
+  if (p.hotkeys) { input.applyHotkeys(); buildTray(); }
+  if (p.controller) input.applyController();
+  if ('dictDir' in p || 'includeNames' in p) openDict();
+  if ('hideFromCapture' in p && win) win.setContentProtection(!!settings.get('hideFromCapture'));
+  if ('launchAtLogin' in p) app.setLoginItemSettings({ openAtLogin: !!settings.get('launchAtLogin'), args: ['--hidden'] });
+  if ('theme' in p) syncNativeTheme();
+  sendAll('settings:changed', settings.all());
+});
+
+// ------------------------------------------------------------------------------------------------
+// Startup
+// ------------------------------------------------------------------------------------------------
+app.on('second-instance', () => showApp());
+app.on('window-all-closed', (e) => e.preventDefault());
+app.on('before-quit', () => { quitting = true; settings.saveNow(); history.saveNow(); helper.stop(); });
+
+app.whenReady().then(() => {
+  app.setAppUserModelId('com.dictsquared.app');
+  protocol.handle('dsq', (req) => {
+    const u = new URL(req.url);
+    const name = path.basename(decodeURIComponent(u.pathname));
+    const dir = u.host === 'capture' ? CAPTURE_DIR : u.host === 'bg' ? BG_DIR : null;
+    if (!dir) return new Response('not found', { status: 404 });
+    return net.fetch(pathToFileURL(path.join(dir, name)).toString());
+  });
+  openDict();
+  helper.start();
+  createWindow();
+  registerIpc();
+  buildTray();
+  const hk = input.applyHotkeys();
+  input.applyController();
+  input.on('action', (a) => onAction(a));
+  input.on('nav', (n) => { if (ov.open) sendToRenderer('input:nav', n); else if (appWin && appWin.isFocused()) appWin.webContents.send('input:nav', n); });
+  input.on('axes', (m) => { if (ov.open) sendToRenderer('input:axes', m); });
+  input.on('padStatus', (s) => sendAll('input:pad', s));
+
+  const hidden = process.argv.includes('--hidden') || settings.get('startHidden');
+  win.webContents.once('did-finish-load', () => {
+    if (!hidden) showApp('home');
+    if (hk.failed.length) tray.displayBalloon?.({ title: 'DictSquared', content: `Shortcut in use by another app: ${hk.failed.map((f) => f.accel).join(', ')}` });
+  });
+});

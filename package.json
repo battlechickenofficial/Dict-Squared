@@ -1,0 +1,23 @@
+{
+  "name": "dictsquared",
+  "productName": "DictSquared",
+  "version": "0.1.0",
+  "description": "辞書² — offline Japanese reading overlay for Windows games",
+  "main": "src/main/main.js",
+  "private": true,
+  "scripts": {
+    "start": "electron .",
+    "build:native": "dotnet publish native/DsqHelper -c Release -o native/out",
+    "build:data": "powershell -ExecutionPolicy Bypass -File tools/download_data.ps1 && python -X utf8 tools/build_db.py _data/raw _data/out",
+    "dist": "npm run build:native && electron-builder --win"
+  },
+  "devDependencies": {
+    "electron": "^45.6.1",
+    "electron-builder": "^26.18.0"
+  },
+  "dependencies": {
+    "@huggingface/transformers": "^4.3.2",
+    "htm": "^3.1.1",
+    "preact": "^11.2.0"
+  }
+}
