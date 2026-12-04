@@ -159,6 +159,7 @@ function App() {
 (async () => {
   const s = await call('settings:get');
   applyTheme(s);
+  call('input:pads').then((p) => setStore({ pads: { ...p, ...store.pads } }), () => {});
   if (IS_APP) {
     document.body.classList.add('app');
     setStore({ settings: s, open: true, view: 'dashboard', tool: 'home' });

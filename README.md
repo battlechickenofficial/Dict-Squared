@@ -58,8 +58,8 @@ The reader is live: the game stays visible and keeps running underneath, and the
 ## Notes
 
 - **Fullscreen games:** use borderless or windowed fullscreen. Exclusive fullscreen can hide any overlay.
-- **Game focus:** the overlay opens without taking focus from the game, because many games pause when they lose it. Its keys (arrows, Enter, Esc, K, C…) are borrowed system-wide only while it is open. It takes focus when you click a text box, and gives it back when it closes. Turn this off in Settings → General.
-- **Controller input:** while the overlay is open the game may still receive the same inputs, because XInput is shared.
+- **Game focus:** the overlay opens without taking focus from the game, because many games pause when they lose it. Its keys (arrows, Enter, Esc, K, C…) are borrowed system-wide only while it is open. It takes focus when you click a text box, or when the game has locked the mouse (so you can use the mouse in the overlay), and gives it back when it closes. Turn this off in Settings → General.
+- **Controllers:** Xbox pads are read through XInput. Switch Pro, PlayStation and other controllers are read through the Windows joystick API, with buttons named by their labels (on a Switch pad, A confirms and − is BACK). Either way, the game may still receive the same inputs while the overlay is open.
 - **Packaging:** `npm run dist` builds an installer with electron-builder. The packaged app keeps its data in `%APPDATA%\DictSquared`.
 
 ## Dev

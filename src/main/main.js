@@ -48,6 +48,7 @@ const kotoba = new Kotoba(settings);
 let win = null;      // the transparent full-screen overlay
 let appWin = null;   // the normal application window (dashboard as a regular app)
 let tray = null;
+const padsConnected = {}; // controllers seen by the helper (windows that load later ask for this)
 let quitting = false;
 
 // overlay state
@@ -255,6 +256,53 @@ function scheduleLive(ms) {
 
 /** Something that identifies what was read, so unchanged results aren't sent again. */
 const readerKey = (r) => (r.lines || []).map((l) => `${l.text}@${Math.round(l.x / 4)},${Math.round(l.y / 4)}`).join('|');
+/** Edit distance, stopping early once it is over `max`. Lines are short, so this is cheap. */
+function editDistance(a, b, max) {
+  if (Math.abs(a.length - b.length) > max) return max + 1;
+  let prev = Array.from({ length: b.length + 1 }, (_, j) => j);
+  for (let i = 1; i <= a.length; i++) {
+    const cur = [i];
+    let best = i;
+    for (let j = 1; j <= b.length; j++) {
+      cur[j] = Math.min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1));
+      if (cur[j] < best) best = cur[j];
+    }
+    if (best > max) return max + 1;
+    prev = cur;
+  }
+  return prev[b.length];
+}
+
+/** The same line read twice: equal, or a character or two read differently (not text being added). */
+function sameLine(a, b) {
+  if (a.text === b.text) return true;
+  const x = a.text.replace(/\s/g, ''), y = b.text.replace(/\s/g, '');
+  if (y.length > x.length && y.startsWith(x.slice(0, Math.max(1, x.length - 1)))) return false; // typed out
+  if (x.length < 4) return false; // short words: any difference is real
+  return editDistance(x, y, Math.max(1, Math.floor(x.length * 0.1))) <= Math.max(1, Math.floor(x.length * 0.1));
+}
+
+/**
+ * OCR of a moving scene wobbles: a character read differently, a box a few pixels off. Each line of
+ * a new reading that is the same line as before, in about the same place (allowing that wobble),
+ * keeps its previous version, so its highlights stay put. Lines that really changed come through
+ * at once, whatever else on screen is moving.
+ */
+function mergeReading(prev, next) {
+  const old = prev?.lines || [];
+  if (!old.length) return next;
+  const used = new Set();
+  let changed = false;
+  const lines = next.lines.map((l) => {
+    const tol = Math.max(6, l.h * 0.6);
+    const i = old.findIndex((o, k) => !used.has(k) && Math.abs(o.x - l.x) <= tol && Math.abs(o.y - l.y) <= tol && sameLine(o, l));
+    if (i < 0) { changed = true; return l; }
+    used.add(i);
+    return old[i];
+  });
+  if (!changed && lines.length === old.length) return prev;
+  return { lines, text: joinText(lines) };
+}
 
 async function liveTick() {
   live.timer = null;
@@ -270,8 +318,8 @@ async function liveTick() {
     }, 30000);
     live.sig = res.sig || null;
     if (!res.same && live.on && ov.open && ov.mode === 'reader') {
-      const reader = buildReaderData(res, dict, phys.width / display.bounds.width);
-      reader.ms = res.ms;
+      const fresh = buildReaderData(res, dict, phys.width / display.bounds.width);
+      const reader = mergeReading(ov.reader, fresh);
       const key = readerKey(reader);
       if (key !== live.key) {
         live.key = key;
@@ -338,6 +386,7 @@ async function openOverlay(mode, payload = {}) {
       win.showInactive();
       if (!OFFSCREEN) win.moveTop();
       setNavKeys(true);
+      watchCursor(true);
     } else if (!wasOpen) {
       win.setFocusable(true);
       ov.focused = true;
@@ -385,9 +434,32 @@ function refreshNavKeys() {
   setNavKeys(true);
 }
 
+// Games that lock the mouse (clipped to the window, or hidden and re-centred) keep it locked while
+// they have focus, so the overlay couldn't be used with the mouse: take focus then, and unclip.
+let cursorTimer = null;
+function watchCursor(on) {
+  clearInterval(cursorTimer);
+  cursorTimer = null;
+  if (!on || OFFSCREEN) return;
+  const check = async () => {
+    if (!ov.open || ov.focused) return watchCursor(false);
+    try {
+      const c = await helper.call('cursor', {}, 1000);
+      if (c.locked && ov.open && !ov.focused) {
+        log('game has locked the mouse: taking focus', JSON.stringify(c));
+        focusOverlay();
+        setTimeout(() => helper.call('unclip', {}, 1000).catch(() => {}), 120);
+      }
+    } catch {}
+  };
+  check();
+  cursorTimer = setInterval(check, 400);
+}
+
 /** The user wants to type in the overlay: take focus from the game for real. */
 function focusOverlay() {
   if (!ov.open || ov.focused || !win || win.isDestroyed()) return;
+  watchCursor(false);
   setNavKeys(false);
   ov.focused = true;
   win.setFocusable(true);
@@ -400,6 +472,7 @@ function closeOverlay() {
   if (!ov.open) return;
   setLive(false);
   setNavKeys(false);
+  watchCursor(false);
   ov.open = false;
   ov.mode = 'hidden';
   input.setOverlayOpen(false);
@@ -500,6 +573,7 @@ function registerIpc() {
     setLive(on && ov.open && ov.mode === 'reader');
   });
   handle('overlay:focus', () => focusOverlay());
+  handle('input:pads', () => ({ ...padsConnected }));
   handle('overlay:state', () => ({ open: ov.open, mode: ov.mode }));
   handle('reader:text', (join) => (ov.reader ? (join === false ? ov.reader.lines.map((l) => l.text).join('\n') : joinText(ov.reader.lines, settings.get('readerJoinLines'))) : ''));
 
@@ -640,7 +714,7 @@ app.whenReady().then(() => {
   input.on('action', (a) => onAction(a));
   input.on('nav', (n) => { if (ov.open) sendToRenderer('input:nav', n); else if (appWin && appWin.isFocused()) appWin.webContents.send('input:nav', n); });
   input.on('axes', (m) => { if (ov.open) sendToRenderer('input:axes', m); });
-  input.on('padStatus', (s) => sendAll('input:pad', s));
+  input.on('padStatus', (s) => { padsConnected[s.pad] = s.connected; sendAll('input:pad', s); });
 
   const hidden = process.argv.includes('--hidden') || settings.get('startHidden');
   win.webContents.once('did-finish-load', () => {

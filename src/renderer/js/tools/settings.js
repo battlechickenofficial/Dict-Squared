@@ -104,7 +104,7 @@ function InputSec() {
   const [info, setInfo] = useState(null);
   useEffect(() => { call('app:info').then(setInfo); }, [s.hotkeys]);
   const c = s.controller;
-  const pads = Object.entries(store.pads).filter(([, v]) => v).map(([k]) => Number(k) + 1);
+  const pads = Object.entries(store.pads).filter(([, v]) => v).map((_, i) => i + 1);
   return html`
     <h4>${t('keyboard')}</h4>
     <${HotkeyRow} action="dashboard" label=${lh('hkDashboard')} failed=${info?.hotkeys.failed} />

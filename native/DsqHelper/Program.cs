@@ -73,6 +73,8 @@ static class Program
             case "ocr": return await Ocr.Run(r);
             case "capture": return Capture.Save(r);
             case "fg": return Win.Foreground();
+            case "cursor": return Win.CursorState();
+            case "unclip": return Win.Unclip();
             case "focus": return Win.Focus(r["hwnd"]!.GetValue<long>());
             case "langs":
                 var a = new JsonArray();
@@ -277,6 +279,31 @@ static class Ocr
 // ------------------------------------------------------------------------------------------------
 static class Win
 {
+    [StructLayout(LayoutKind.Sequential)] struct POINT { public int X, Y; }
+    [StructLayout(LayoutKind.Sequential)] struct CURSORINFO { public int cbSize, flags; public IntPtr hCursor; public POINT pt; }
+    [DllImport("user32.dll")] static extern bool GetCursorInfo(ref CURSORINFO ci);
+    [DllImport("user32.dll")] static extern bool GetClipCursor(out RECT r);
+    [DllImport("user32.dll")] static extern bool ClipCursor(IntPtr r);
+    [DllImport("user32.dll")] static extern int GetSystemMetrics(int i);
+
+    /** Whether something (a game) has locked the mouse: clipped to a smaller area, or hidden. */
+    public static JsonObject CursorState()
+    {
+        GetClipCursor(out var c);
+        int vx = GetSystemMetrics(76), vy = GetSystemMetrics(77), vw = GetSystemMetrics(78), vh = GetSystemMetrics(79);
+        bool clipped = c.L > vx || c.T > vy || c.R < vx + vw || c.B < vy + vh;
+        var ci = new CURSORINFO { cbSize = Marshal.SizeOf<CURSORINFO>() };
+        bool showing = !GetCursorInfo(ref ci) || (ci.flags & 1) != 0;
+        // games that re-centre a hidden cursor every frame (no clip): hidden and parked mid-window
+        bool centred = false;
+        var fg = GetForegroundWindow();
+        if (fg != IntPtr.Zero && GetWindowRect(fg, out var r))
+            centred = Math.Abs(ci.pt.X - (r.L + r.R) / 2) <= 3 && Math.Abs(ci.pt.Y - (r.T + r.B) / 2) <= 3;
+        return new JsonObject { ["clipped"] = clipped, ["showing"] = showing, ["centred"] = centred, ["locked"] = clipped || (!showing && centred) };
+    }
+
+    public static JsonObject Unclip() { ClipCursor(IntPtr.Zero); return new JsonObject(); }
+
     [StructLayout(LayoutKind.Sequential)] struct RECT { public int L, T, R, B; }
     [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
     [DllImport("user32.dll")] static extern bool GetWindowRect(IntPtr h, out RECT r);
@@ -347,6 +374,83 @@ static class Gamepad
         (0x1000, "A"), (0x2000, "B"), (0x4000, "X"), (0x8000, "Y"),
     };
 
+    // ---- non-Xbox controllers (Switch Pro, DualSense, generic HID pads) through the joystick API,
+    // which, like XInput, keeps working while a game has focus. Xbox pads are left to XInput.
+    [StructLayout(LayoutKind.Sequential)]
+    struct JoyInfoEx { public int Size, Flags, X, Y, Z, R, U, V, Buttons, ButtonNumber, POV, Reserved1, Reserved2; }
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    struct JoyCaps
+    {
+        public ushort Mid, Pid;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)] public string Name;
+        public int XMin, XMax, YMin, YMax, ZMin, ZMax, NumButtons, PeriodMin, PeriodMax, RMin, RMax, UMin, UMax, VMin, VMax, Caps, MaxAxes, NumAxes, MaxButtons;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)] public string RegKey;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 260)] public string OemVxD;
+    }
+    [DllImport("winmm.dll")] static extern int joyGetPosEx(int id, ref JoyInfoEx info);
+    [DllImport("winmm.dll", CharSet = CharSet.Unicode)] static extern int joyGetDevCapsW(int id, out JoyCaps caps, int size);
+    const int JoyMax = 16, JoyBase = 4; // joystick n is reported as pad JoyBase + n
+    const int JOY_RETURNALL = 0xFF, JOYCAPS_HASZ = 1, JOYCAPS_HASR = 2, JOYCAPS_HASU = 4, JOYCAPS_HASV = 8;
+
+    // button bit -> name, by maker. Names follow the labels on the pad (Nintendo A = A = confirm).
+    static readonly string[] NintendoButtons = { "B", "A", "Y", "X", "LB", "RB", "LT", "RT", "BACK", "START", "LS", "RS", "GUIDE", "" };
+    static readonly string[] SonyButtons = { "X", "A", "B", "Y", "LB", "RB", "LT", "RT", "BACK", "START", "LS", "RS", "GUIDE", "BACK" };
+    static readonly string[] GenericButtons = { "A", "B", "X", "Y", "LB", "RB", "BACK", "START", "LS", "RS", "LT", "RT" };
+
+    static readonly JoyCaps?[] joyCaps = new JoyCaps?[JoyMax];
+
+    static int GetJoy(int id, out XState s)
+    {
+        s = default;
+        var info = new JoyInfoEx { Size = Marshal.SizeOf<JoyInfoEx>(), Flags = JOY_RETURNALL };
+        if (joyGetPosEx(id, ref info) != 0) { joyCaps[id] = null; return 1167; }
+        if (joyCaps[id] == null)
+        {
+            if (joyGetDevCapsW(id, out var c, Marshal.SizeOf<JoyCaps>()) != 0) return 1167;
+            joyCaps[id] = c;
+        }
+        var caps = joyCaps[id]!.Value;
+        if (caps.Mid == 0x045E) return 1167; // Microsoft: an Xbox pad, already read through XInput
+        var names = caps.Mid == 0x057E ? NintendoButtons : caps.Mid == 0x054C ? SonyButtons : GenericButtons;
+        ushort b = 0;
+        byte lt = 0, rt = 0;
+        for (int i = 0; i < names.Length; i++)
+        {
+            if ((info.Buttons & (1 << i)) == 0 || names[i] == "") continue;
+            switch (names[i])
+            {
+                case "LT": lt = 255; break;
+                case "RT": rt = 255; break;
+                default: foreach (var (m, n) in Buttons) if (n == names[i]) b |= m; break;
+            }
+        }
+        // D-pad from the hat (hundredths of a degree, 65535 = centred)
+        if (info.POV >= 0 && info.POV < 36000)
+        {
+            int d = info.POV;
+            if (d >= 31500 || d <= 4500) b |= 0x0001;
+            if (d >= 4500 && d <= 13500) b |= 0x0008;
+            if (d >= 13500 && d <= 22500) b |= 0x0002;
+            if (d >= 22500 && d <= 31500) b |= 0x0004;
+        }
+        static short Norm(int v, int min, int max, bool invert)
+        {
+            if (max <= min) return 0;
+            double d = (v - (min + max) / 2.0) / ((max - min) / 2.0);
+            d = Math.Clamp(invert ? -d : d, -1, 1);
+            return (short)(d * 32767);
+        }
+        s.Buttons = b; s.LT = lt; s.RT = rt;
+        s.LX = Norm(info.X, caps.XMin, caps.XMax, false);
+        s.LY = Norm(info.Y, caps.YMin, caps.YMax, true);
+        // right stick: Z/R on most pads (DualSense), U/V (Rx/Ry) on others (Switch Pro)
+        if ((caps.Caps & JOYCAPS_HASZ) != 0 && (caps.Caps & JOYCAPS_HASR) != 0)
+        { s.RX = Norm(info.Z, caps.ZMin, caps.ZMax, false); s.RY = Norm(info.R, caps.RMin, caps.RMax, true); }
+        else if ((caps.Caps & JOYCAPS_HASU) != 0 && (caps.Caps & JOYCAPS_HASV) != 0)
+        { s.RX = Norm(info.U, caps.UMin, caps.UMax, false); s.RY = Norm(info.V, caps.VMin, caps.VMax, true); }
+        return 0;
+    }
+
     static Thread thread;
     static volatile bool running, analog;
     static bool useEx = true;
@@ -357,7 +461,7 @@ static class Gamepad
         if (enabled && !running)
         {
             running = true;
-            thread = new Thread(Loop) { IsBackground = true, Name = "xinput" };
+            thread = new Thread(Loop) { IsBackground = true, Name = "gamepad" };
             thread.Start();
         }
         else if (!enabled) running = false;
@@ -400,16 +504,17 @@ static class Gamepad
 
     static void Loop()
     {
-        var prev = new HashSet<string>[4];
-        var connected = new bool[4];
+        const int Total = JoyBase + JoyMax;
+        var prev = new HashSet<string>[Total];
+        var connected = new bool[Total];
         int tick = 0;
         while (running)
         {
-            for (int i = 0; i < 4; i++)
+            for (int i = 0; i < Total; i++)
             {
                 // probing disconnected pads is slow, so only every ~second
                 if (!connected[i] && tick % 60 != 0) continue;
-                int rc = Get(i, out var s);
+                int rc = i < JoyBase ? Get(i, out var s) : GetJoy(i - JoyBase, out s);
                 bool now = rc == 0;
                 if (now != connected[i])
                 {
