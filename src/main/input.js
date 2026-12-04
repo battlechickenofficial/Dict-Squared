@@ -5,6 +5,16 @@ const { EventEmitter } = require('events');
 
 const ACTIONS = ['dashboard', 'reader', 'screenText', 'hide'];
 
+// What each numpad key turns into when NumLock is off (num5 becomes Clear, which shortcuts can't use)
+const NUMPAD_OFF = { num0: 'Insert', num1: 'End', num2: 'Down', num3: 'PageDown', num4: 'Left', num6: 'Right', num7: 'Home', num8: 'Up', num9: 'PageUp', numdec: 'Delete' };
+function numpadAlt(acc) {
+  const parts = acc.split('+');
+  const alt = NUMPAD_OFF[parts[parts.length - 1].toLowerCase()];
+  if (!alt) return null;
+  parts[parts.length - 1] = alt;
+  return parts.join('+');
+}
+
 class Input extends EventEmitter {
   constructor(settings, helper) {
     super();
@@ -36,6 +46,9 @@ class Input extends EventEmitter {
       let ok = false;
       try { ok = globalShortcut.register(acc, () => this.emit('action', a, 'keyboard')); } catch { ok = false; }
       (ok ? this.registered : this.failed).push({ action: a, accel: acc });
+      // With NumLock off, Windows sends numpad keys as Insert/End/arrows…, so register that version too
+      const alt = numpadAlt(acc);
+      if (ok && alt) try { globalShortcut.register(alt, () => this.emit('action', a, 'keyboard')); } catch {}
     }
     return { registered: this.registered, failed: this.failed };
   }
