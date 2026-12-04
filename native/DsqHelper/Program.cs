@@ -40,6 +40,9 @@ static class Program
     {
         Console.InputEncoding = Encoding.UTF8;
         stdout = Console.OpenStandardOutput();
+        // anything unexpected goes to stderr (the app logs it) before the process ends
+        AppDomain.CurrentDomain.UnhandledException += (_, e) => Console.Error.WriteLine("unhandled: " + e.ExceptionObject);
+        TaskScheduler.UnobservedTaskException += (_, e) => { Console.Error.WriteLine("unobserved: " + e.Exception); e.SetObserved(); };
         Send(new JsonObject { ["ev"] = "ready", ["pid"] = Environment.ProcessId });
         var stdin = new StreamReader(Console.OpenStandardInput(), Encoding.UTF8);
         string line;
@@ -66,12 +69,15 @@ static class Program
         Gamepad.Stop();
     }
 
+    static readonly SemaphoreSlim Busy = new(1, 1);
+
     static async Task<JsonObject> Handle(JsonObject r)
     {
         switch (r["cmd"]?.GetValue<string>())
         {
-            case "ocr": return await Ocr.Run(r);
-            case "capture": return Capture.Save(r);
+            // one capture/OCR at a time: the OCR engine isn't made to be used from two threads at once
+            case "ocr": await Busy.WaitAsync(); try { return await Ocr.Run(r); } finally { Busy.Release(); }
+            case "capture": await Busy.WaitAsync(); try { return Capture.Save(r); } finally { Busy.Release(); }
             case "fg": return Win.Foreground();
             case "cursor": return Win.CursorState();
             case "unclip": return Win.Unclip();

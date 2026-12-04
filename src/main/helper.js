@@ -21,14 +21,21 @@ class Helper extends EventEmitter {
 
   start() {
     if (this.proc || !this.available()) return;
-    this.proc = spawn(this.exe, [], { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true, cwd: path.dirname(this.exe) });
-    this.proc.stdout.setEncoding('utf8');
-    this.proc.stdout.on('data', (d) => this.onData(d));
-    this.proc.stderr.on('data', (d) => console.error('[helper]', String(d).trim()));
-    this.proc.on('exit', (code) => {
-      this.proc = null;
-      for (const p of this.pending.values()) p.reject(new Error('helper exited'));
+    const proc = spawn(this.exe, [], { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true, cwd: path.dirname(this.exe) });
+    this.proc = proc;
+    this.started = Date.now();
+    proc.stdout.setEncoding('utf8');
+    proc.stdout.on('data', (d) => this.onData(d));
+    proc.stderr.on('data', (d) => console.error('[helper]', String(d).trim()));
+    // a request written just as the helper dies fails with EPIPE: that must not crash the app
+    proc.stdin.on('error', () => {});
+    proc.on('error', (e) => console.error('[helper] could not run:', e.message));
+    proc.on('exit', (code, signal) => {
+      if (this.proc === proc) this.proc = null;
+      console.error('[helper] exited', code ?? signal);
+      for (const p of this.pending.values()) { clearTimeout(p.timer); p.reject(new Error('helper exited')); }
       this.pending.clear();
+      if (Date.now() - this.started > 60000) this.restarts = 0; // it had been running fine: keep restarting it
       if (!this.stopping && this.restarts++ < 5) setTimeout(() => { this.start(); this.emit('restarted'); }, 800);
     });
   }
@@ -60,7 +67,8 @@ class Helper extends EventEmitter {
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => { this.pending.delete(id); reject(new Error(cmd + ' timed out')); }, timeoutMs);
       this.pending.set(id, { resolve, reject, timer });
-      this.proc.stdin.write(JSON.stringify({ id, cmd, ...args }) + '\n');
+      try { this.proc.stdin.write(JSON.stringify({ id, cmd, ...args }) + '\n'); }
+      catch { clearTimeout(timer); this.pending.delete(id); reject(new Error('helper exited')); }
     });
   }
 }
