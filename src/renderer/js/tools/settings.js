@@ -44,7 +44,7 @@ function HotkeyRow({ action, label, failed }) {
   const s = store.settings;
   const [rec, setRec] = useState(false);
   const ref = useRef();
-  const start = async () => { await call('sys:suspendHotkeys'); setRec(true); setTimeout(() => ref.current?.focus(), 0); };
+  const start = async () => { await call('overlay:focus').catch(() => {}); await call('sys:suspendHotkeys'); setRec(true); setTimeout(() => ref.current?.focus(), 0); };
   const stop = async (val) => {
     setRec(false);
     if (val !== undefined) await hkSet(action)(val);
@@ -93,6 +93,7 @@ function General() {
     ${s.uiLanguage === 'mixed' && html`<${Toggle} label=${lh('buttonHints')} value=${s.buttonHints} onChange=${set('buttonHints')} />`}
     <${Toggle} label=${lh('launchAtLogin')} value=${s.launchAtLogin} onChange=${set('launchAtLogin')} />
     <${Toggle} label=${lh('startHidden')} value=${s.startHidden} onChange=${set('startHidden')} />
+    <${Toggle} label=${lh('keepGameFocus')} desc=${tt('Many games pause when they lose focus. The overlay still works with the mouse, keyboard and controller; it only takes focus when you click a text box.', '多くのゲームはフォーカスを失うと一時停止します。マウス・キーボード・コントローラーはそのまま使え、文字入力欄をクリックしたときだけフォーカスを取ります。')} value=${s.keepGameFocus} onChange=${set('keepGameFocus')} />
     <${Toggle} label=${lh('restoreFocus')} value=${s.restoreFocus} onChange=${set('restoreFocus')} />
     <${Segmented} label=${lh('overlayDisplay')} value=${s.overlayDisplay} onChange=${set('overlayDisplay')}
       options=${[['cursor', tb('dispCursor')], ['foreground', tb('dispFg')], ['primary', tb('dispPrimary')]]} />`;
@@ -382,7 +383,7 @@ function About() {
 
 const BODIES = { general: General, input: InputSec, appearance: Appearance, layout: Layout, reader: ReaderSec, dictionary: DictionarySec, translator: TranslatorSec, ai: AiSec, kotoba: KotobaSec, about: About };
 const RESET_KEYS = {
-  general: ['uiLanguage', 'buttonHints', 'startHidden', 'restoreFocus', 'overlayDisplay'], input: ['hotkeys', 'controller'],
+  general: ['uiLanguage', 'buttonHints', 'startHidden', 'keepGameFocus', 'restoreFocus', 'overlayDisplay'], input: ['hotkeys', 'controller'],
   appearance: ['theme', 'themeCustom', 'fontFamily', 'fontScale', 'radius', 'panelOpacity', 'backdrop', 'dimAmount', 'blurAmount', 'readerDim', 'backgroundTint', 'animations', 'animationStyle'],
   layout: ['layout'], reader: ['ocrLanguage', 'ocrScale', 'readerRefreshMs', 'hideFromCapture', 'readerShowFurigana', 'readerAutoCopy', 'readerHoverSelect', 'readerShowTokens'],
   dictionary: ['includeNames', 'sentenceCount', 'showRomaji', 'historyEnabled'], translator: ['translateEngine', 'translateAuto'],

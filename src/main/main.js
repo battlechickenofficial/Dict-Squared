@@ -1,7 +1,7 @@
 'use strict';
 // DictSquared main process: tray app + one transparent, always-on-top overlay window that hosts
 // the dashboard, the screen reader and the mini dashboard.
-const { app, BrowserWindow, Tray, Menu, ipcMain, screen, clipboard, shell, dialog, protocol, net, nativeImage, nativeTheme } = require('electron');
+const { app, BrowserWindow, Tray, Menu, ipcMain, screen, clipboard, shell, dialog, protocol, net, nativeImage, nativeTheme, globalShortcut } = require('electron');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
@@ -56,6 +56,7 @@ const ov = {
   mode: 'hidden',        // 'dashboard' | 'reader' | 'screenText'
   display: null,
   prevHwnd: 0,
+  focused: false,        // the overlay took keyboard focus from the game
   reader: null,          // last OCR result (lines, tokens …)
   capture: '',           // dsq:// url of the frozen frame
   busy: false,
@@ -329,8 +330,17 @@ async function openOverlay(mode, payload = {}) {
       display: { width: ov.display.bounds.width, height: ov.display.bounds.height, scale: ov.display.scaleFactor },
     });
     log('showing on display', JSON.stringify(ov.display.bounds), 'error=' + error);
-    if (!wasOpen && OFFSCREEN) win.showInactive();
-    else if (!wasOpen) {
+    if (!wasOpen && (OFFSCREEN || settings.get('keepGameFocus'))) {
+      // leave the game focused (many games pause when they lose focus): the overlay still takes
+      // the mouse, and its keys are borrowed system-wide until it closes or you click a text box
+      win.setFocusable(false);
+      ov.focused = false;
+      win.showInactive();
+      if (!OFFSCREEN) win.moveTop();
+      setNavKeys(true);
+    } else if (!wasOpen) {
+      win.setFocusable(true);
+      ov.focused = true;
       win.show();
       win.focus();
       win.moveTop();
@@ -340,9 +350,56 @@ async function openOverlay(mode, payload = {}) {
   } catch (e) { log('openOverlay failed', e.stack); } finally { ov.busy = false; }
 }
 
+// ------------------------------------------------------------------ keys while the game keeps focus
+// Plain keys the overlay uses, borrowed with global shortcuts only while it is open and unfocused.
+const NAV_KEYS = ['Up', 'Down', 'Left', 'Right', 'Enter', 'Escape', 'Space', 'Backspace', 'Home', 'End',
+  'K', 'C', 'T', 'D', 'Ctrl+Tab', 'Ctrl+Shift+Tab', 'Ctrl+PageUp', 'Ctrl+PageDown'];
+let navKeysOn = false;
+let navKeysHeld = [];
+
+function setNavKeys(on) {
+  if (on === navKeysOn) return;
+  navKeysOn = on;
+  if (!on) {
+    for (const acc of navKeysHeld) try { globalShortcut.unregister(acc); } catch {}
+    navKeysHeld = [];
+    return;
+  }
+  for (const acc of NAV_KEYS) {
+    if (globalShortcut.isRegistered(acc)) continue; // one of the user's own shortcuts
+    try {
+      const ok = globalShortcut.register(acc, () => {
+        const parts = acc.split('+');
+        sendToRenderer('input:key', { key: parts[parts.length - 1], ctrl: parts.includes('Ctrl'), shift: parts.includes('Shift') });
+      });
+      if (ok) navKeysHeld.push(acc); else log('could not borrow key', acc);
+    } catch (e) { log('could not borrow key', acc, e.message); }
+  }
+}
+
+/** Re-borrow the keys after the user's shortcuts were re-registered (that clears every shortcut). */
+function refreshNavKeys() {
+  if (!navKeysOn) return;
+  navKeysOn = false;
+  navKeysHeld = [];
+  setNavKeys(true);
+}
+
+/** The user wants to type in the overlay: take focus from the game for real. */
+function focusOverlay() {
+  if (!ov.open || ov.focused || !win || win.isDestroyed()) return;
+  setNavKeys(false);
+  ov.focused = true;
+  win.setFocusable(true);
+  if (OFFSCREEN) return;
+  win.focus();
+  helper.call('focus', { hwnd: nativeHandle() }, 1500).catch(() => {});
+}
+
 function closeOverlay() {
   if (!ov.open) return;
   setLive(false);
+  setNavKeys(false);
   ov.open = false;
   ov.mode = 'hidden';
   input.setOverlayOpen(false);
@@ -356,7 +413,9 @@ function hideNow() {
   if (ov.open || !win || win.isDestroyed()) return;
   if (OFFSCREEN) return;
   win.hide();
-  if (settings.get('restoreFocus') && ov.prevHwnd) helper.call('focus', { hwnd: ov.prevHwnd }, 1500).catch(() => {});
+  const tookFocus = ov.focused;
+  ov.focused = false;
+  if (tookFocus && settings.get('restoreFocus') && ov.prevHwnd) helper.call('focus', { hwnd: ov.prevHwnd }, 1500).catch(() => {});
 }
 
 function onAction(action) {
@@ -440,6 +499,7 @@ function registerIpc() {
     if (on && ov.open && ov.mode !== 'screenText') ov.mode = 'reader';
     setLive(on && ov.open && ov.mode === 'reader');
   });
+  handle('overlay:focus', () => focusOverlay());
   handle('overlay:state', () => ({ open: ov.open, mode: ov.mode }));
   handle('reader:text', (join) => (ov.reader ? (join === false ? ov.reader.lines.map((l) => l.text).join('\n') : joinText(ov.reader.lines, settings.get('readerJoinLines'))) : ''));
 
@@ -535,7 +595,7 @@ function registerIpc() {
     return r.canceled ? null : r.filePaths[0];
   });
   handle('sys:suspendHotkeys', () => input.suspendHotkeys());
-  handle('sys:resumeHotkeys', () => input.applyHotkeys());
+  handle('sys:resumeHotkeys', () => { const r = input.applyHotkeys(); refreshNavKeys(); return r; });
   handle('sys:captureCombo', () => input.captureCombo());
   handle('sys:ocrLangs', async () => (await helper.call('langs')).langs);
   handle('sys:quit', () => { quitting = true; app.quit(); });
@@ -545,7 +605,7 @@ function registerIpc() {
 // Settings side effects
 // ------------------------------------------------------------------------------------------------
 settings.on('change', (p) => {
-  if (p.hotkeys) { input.applyHotkeys(); buildTray(); }
+  if (p.hotkeys) { input.applyHotkeys(); refreshNavKeys(); buildTray(); }
   if (p.controller) input.applyController();
   if ('dictDir' in p || 'includeNames' in p) openDict();
   if ('hideFromCapture' in p && win) win.setContentProtection(live.on || !!settings.get('hideFromCapture'));

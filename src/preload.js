@@ -20,6 +20,7 @@ contextBridge.exposeInMainWorld('dsq', {
   onOverlayClose: on('overlay:close'),
   onOverlayBusy: on('overlay:busy'),
   onReaderUpdate: on('reader:update'),
+  onKey: on('input:key'),
   onSettings: on('settings:changed'),
   onNav: on('input:nav'),
   onAxes: on('input:axes'),

@@ -59,12 +59,39 @@ function route(action, e) {
   }
   if (action === 'ok' && !e) {
     const el = document.activeElement;
-    if (el && el !== document.body) { el.click(); if (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA') el.focus(); return true; }
+    if (el && el !== document.body) {
+      el.click();
+      if (isTextField(el)) { takeFocus(el); el.focus(); }
+      return true;
+    }
   }
   return false;
 }
 
-window.addEventListener('keydown', (e) => {
+const isTextField = (el) => !!el && ((el.tagName === 'INPUT' && !['checkbox', 'radio', 'range', 'button'].includes(el.type)) || el.tagName === 'TEXTAREA' || el.tagName === 'SELECT' || el.isContentEditable);
+
+/** The overlay opens without taking focus from the game; typing needs it, so ask for it then. */
+function takeFocus(el) {
+  if (document.hasFocus()) return;
+  call('overlay:focus').then(() => setTimeout(() => el?.focus(), 30), () => {});
+}
+
+window.addEventListener('keydown', (e) => onKey(e), true);
+
+// keys borrowed system-wide while the game keeps focus arrive here
+const KEY_NAMES = { Up: 'ArrowUp', Down: 'ArrowDown', Left: 'ArrowLeft', Right: 'ArrowRight', Space: ' ' };
+api.onKey((k) => {
+  if (!store.open || store.closing) return;
+  const key = KEY_NAMES[k.key] || (k.key.length === 1 ? k.key.toLowerCase() : k.key);
+  const el = document.activeElement;
+  // Enter activates the focused control, as it would with real focus
+  if (key === 'Enter' && store.view !== 'reader' && !k.ctrl) { markKeyboard(true); route('ok', null); return; }
+  onKey({ key, ctrlKey: !!k.ctrl, shiftKey: !!k.shift, altKey: false, metaKey: false, target: el, preventDefault() {} });
+});
+
+window.addEventListener('mousedown', (e) => { if (store.open && isTextField(e.target)) takeFocus(e.target); }, true);
+
+function onKey(e) {
   if (!store.open || store.closing) return;
   if (e.target?.dataset?.recording !== undefined) return; // hotkey recorder owns the keyboard
   const map = { ArrowUp: 'up', ArrowDown: 'down', ArrowLeft: 'left', ArrowRight: 'right', Escape: 'back' };
@@ -85,7 +112,7 @@ window.addEventListener('keydown', (e) => {
     return;
   }
   if (route(action, e)) e.preventDefault();
-}, true);
+}
 
 api.onNav((n) => {
   if (!store.open || store.closing) return;

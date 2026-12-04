@@ -65,6 +65,7 @@ const S = {
   uiLanguage: ['Interface language', '表示言語'], langMixed: ['日本語 buttons + English', 'ボタン日本語＋英語'], langJa: ['日本語', '日本語'], langEn: ['English', 'English'],
   buttonHints: ['English hints under buttons', 'ボタンの下に英語ヒント'],
   launchAtLogin: ['Start with Windows', 'Windows起動時に開始'], startHidden: ['Start hidden in the tray', 'トレイに隠して起動'],
+  keepGameFocus: ["Don't take focus from the game", 'ゲームのフォーカスを奪わない'],
   restoreFocus: ['Give focus back to the game when closing', '閉じたらゲームにフォーカスを戻す'],
   overlayDisplay: ['Open the overlay on', 'オーバーレイを表示する画面'], dispCursor: ['Monitor with the mouse', 'マウスのある画面'], dispFg: ['Monitor with the game', 'ゲームの画面'], dispPrimary: ['Primary monitor', 'メイン画面'],
   hkDashboard: ['Dashboard', 'ダッシュボード'], hkReader: ['Screen reader', '画面読み'], hkScreenText: ['Screen text panel', '画面テキスト'], hkHide: ['Hide overlay', 'オーバーレイを隠す'],

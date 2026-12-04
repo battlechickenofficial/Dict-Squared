@@ -17,6 +17,7 @@ const DEFAULTS = {
   launchAtLogin: false,
   startHidden: false,             // start in the tray without showing the dashboard
   showTrayTips: true,
+  keepGameFocus: true,            // open the overlay without taking focus (games often pause without it)
   restoreFocus: true,             // give focus back to the game when the overlay closes
   overlayDisplay: 'cursor',       // 'cursor' | 'foreground' | 'primary' — which monitor the overlay opens on
 
