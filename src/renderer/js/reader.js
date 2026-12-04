@@ -27,6 +27,35 @@ function flatten(reader) {
   return out;
 }
 
+export function firstSelectable(reader) {
+  let i = 0;
+  for (const l of reader?.lines || []) for (const tk of l.tokens) { if (tk.entryId || tk.name) return i; i++; }
+  return 0;
+}
+
+/**
+ * The reader keeps reading the screen while it's open. Keep the selection on the same word if it is
+ * still there (it may have moved a little), otherwise on whatever word is now closest to it.
+ */
+export function applyReaderUpdate(reader) {
+  const old = flat()[store.selection];
+  const next = flatten(reader);
+  let sel = firstSelectable(reader);
+  if (old && next.length) {
+    const cx = old.r.x + old.r.w / 2, cy = old.r.y + old.r.h / 2;
+    const dist = (o) => Math.hypot(o.r.x + o.r.w / 2 - cx, o.r.y + o.r.h / 2 - cy);
+    let best = -1, bd = Infinity, same = -1, sd = Infinity;
+    next.forEach((o, i) => {
+      const d = dist(o);
+      if (d < bd) { bd = d; best = i; }
+      if (o.tok.surface === old.tok.surface && d < sd) { sd = d; same = i; }
+    });
+    sel = same >= 0 && sd < Math.max(old.r.h, 24) * 4 ? same : best;
+  }
+  flatCache = { reader, flat: next };
+  setStore({ reader, selection: sel });
+}
+
 let flatCache = { reader: null, flat: [] };
 function flat() {
   if (flatCache.reader !== store.reader) flatCache = { reader: store.reader, flat: flatten(store.reader) };
@@ -99,8 +128,6 @@ function copySelected() {
 
 let kotobaToggle = null; // set by the popup
 
-function rescan() { call('overlay:mode', 'reader', { rescan: true }); }
-
 handlers.reader = (action, e) => {
   switch (action) {
     case 'left': select(store.selection - 1); return true;
@@ -119,7 +146,6 @@ handlers.reader = (action, e) => {
       if (e.key === 'Enter' || e.key === ' ') { searchSelected(); return true; }
       if (k === 'k') { kotobaToggle?.(); return true; }
       if (k === 'c') { copySelected(); return true; }
-      if (k === 'r') { rescan(); return true; }
       if (k === 'd') { setStore({ view: 'dashboard', tool: 'home' }); return true; }
       if (k === 't') { handlers.reader('view'); return true; }
       if (e.key === 'Home') { select(0); return true; }
@@ -254,9 +280,13 @@ export function Reader({ active }) {
     setLoading(true);
     getEntry(id).then((e) => { if (live) { setEntry(e); setLoading(false); } });
     return () => { live = false; };
-  }, [item?.tok.entryId, item]);
+  }, [item?.tok.entryId]);
 
   useEffect(() => { pointer.visible = false; }, [store.reader]);
+
+  // live reading runs only while the reader is in front
+  const live = active && store.open && !store.closing;
+  useEffect(() => { call('reader:live', live).catch(() => {}); }, [live]);
 
   const onMove = (e) => {
     if (!active || !s.readerHoverSelect) return;
@@ -275,11 +305,9 @@ export function Reader({ active }) {
       ? html`<div class="tok-hint" style=${{ left: o.r.x + 'px', top: o.r.y + 'px', width: o.r.w + 'px', height: o.r.h + 'px' }}></div>` : null)}
     ${item && html`<div class=${cls('sel', 'sel-' + hl)} style=${{ left: item.r.x - 3 + 'px', top: item.r.y - 2 + 'px', width: item.r.w + 6 + 'px', height: item.r.h + 4 + 'px' }}></div>`}
     ${item && active && html`<${Popup} item=${item} entry=${entry} loading=${loading} />`}
-    ${active && !f.length && !store.busy && html`<div class="reader-empty">${store.error || t('noText')}
-      <button class="btn btn-sm" onClick=${(e) => { e.stopPropagation(); rescan(); }}>${tb('rescan')}</button></div>`}
+    ${active && !f.length && !store.busy && html`<div class="reader-empty">${store.error || t('noText')}</div>`}
     ${active && html`<div class="reader-help">
       <span>${Object.keys(store.pads).some((k) => store.pads[k]) ? t('readerPadHelp') : t('readerHelp')}</span>
-      <button class="btn btn-sm" onClick=${(e) => { e.stopPropagation(); rescan(); }}>⟳ ${tb('rescan')}</button>
       <button class="btn btn-sm" onClick=${(e) => { e.stopPropagation(); setStore({ view: 'dashboard', tool: 'home' }); }}>⌂ ${tb('home')}</button>
       <button class="btn btn-sm" onClick=${(e) => { e.stopPropagation(); call('overlay:close'); }}>✕ ${tb('close')}</button>
     </div>`}

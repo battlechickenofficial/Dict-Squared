@@ -35,6 +35,8 @@ npm start
 
 **In the screen reader**
 
+The reader is live: the game stays visible and keeps running underneath, and the text is read again about once a second (Settings → Screen reader). The overlay is left out of screen capture while the reader is open, so it won't show in recordings or streams.
+
 | Action | Keys | Controller |
 |---|---|---|
 | Move between words | Arrow keys or mouse | D-pad or left stick |
@@ -42,7 +44,6 @@ npm start
 | Open the word in the dictionary | Enter | A |
 | Add/remove the word in Kotoba | K | Y |
 | Copy the word | C | X |
-| Rescan the screen | R | — |
 | Close | Esc | B |
 
 **In the dashboard**

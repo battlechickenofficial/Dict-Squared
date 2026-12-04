@@ -232,6 +232,57 @@ async function grab(display, withOcr) {
   return { capture: 'dsq://capture/' + name, reader };
 }
 
+// ------------------------------------------------------------------ live screen reader
+// While the reader is in front, the screen is read again and again so the game can keep moving.
+// The overlay is excluded from capture meanwhile, so OCR sees the game through it.
+const live = { on: false, timer: null, running: false, sig: null, key: '' };
+
+function setLive(on) {
+  on = !!on;
+  if (live.on === on) return;
+  live.on = on;
+  if (win && !win.isDestroyed()) win.setContentProtection(on || !!settings.get('hideFromCapture'));
+  clearTimeout(live.timer);
+  live.timer = null;
+  if (on) scheduleLive(250);
+}
+
+function scheduleLive(ms) {
+  clearTimeout(live.timer);
+  live.timer = setTimeout(liveTick, ms ?? (settings.get('readerRefreshMs') || 1000));
+}
+
+/** Something that identifies what was read, so unchanged results aren't sent again. */
+const readerKey = (r) => (r.lines || []).map((l) => `${l.text}@${Math.round(l.x / 4)},${Math.round(l.y / 4)}`).join('|');
+
+async function liveTick() {
+  live.timer = null;
+  if (!live.on || !ov.open || ov.mode !== 'reader') return;
+  if (ov.busy || live.running) return scheduleLive();
+  live.running = true;
+  try {
+    const display = ov.display;
+    const phys = screen.dipToScreenRect(null, display.bounds);
+    const res = await helper.call('ocr', {
+      x: phys.x, y: phys.y, w: phys.width, h: phys.height,
+      lang: settings.get('ocrLanguage'), scale: settings.get('ocrScale'), sig: true, prevSig: live.sig,
+    }, 30000);
+    live.sig = res.sig || null;
+    if (!res.same && live.on && ov.open && ov.mode === 'reader') {
+      const reader = buildReaderData(res, dict, phys.width / display.bounds.width);
+      reader.ms = res.ms;
+      const key = readerKey(reader);
+      if (key !== live.key) {
+        live.key = key;
+        ov.reader = reader;
+        sendToRenderer('reader:update', reader);
+      }
+    }
+  } catch (e) { log('live read failed', e.message); }
+  finally { live.running = false; }
+  if (live.on) scheduleLive();
+}
+
 async function openOverlay(mode, payload = {}) {
   log('openOverlay', mode, JSON.stringify(payload), 'busy=' + ov.busy);
   if (ov.busy) return;
@@ -250,18 +301,20 @@ async function openOverlay(mode, payload = {}) {
     let grabbed = { capture: ov.capture, reader: ov.reader };
     let error = '';
     if (wantFrame && (!wasOpen || needOcr && payload.rescan) || needOcr && !ov.reader) {
-      if (wasOpen) { win.setOpacity(0); await delay(70); }
+      const hideSelf = wasOpen && !live.on; // a live reader is already left out of the capture
+      if (hideSelf) { win.setOpacity(0); await delay(70); }
       try {
         sendToRenderer('overlay:busy', { mode });
         grabbed = await grab(ov.display, needOcr);
       } catch (e) {
         error = e.message;
         grabbed = { capture: '', reader: needOcr ? { lines: [], text: '' } : null };
-      } finally { if (wasOpen) win.setOpacity(1); }
-      if (grabbed.reader) ov.reader = grabbed.reader;
+      } finally { if (hideSelf) win.setOpacity(1); }
+      if (grabbed.reader) { ov.reader = grabbed.reader; live.key = readerKey(ov.reader); live.sig = null; }
       ov.capture = grabbed.capture;
     }
     ov.mode = mode;
+    if (mode !== 'reader') setLive(false);
     ov.open = true;
     input.setOverlayOpen(true);
     if (!wasOpen) {
@@ -289,6 +342,7 @@ async function openOverlay(mode, payload = {}) {
 
 function closeOverlay() {
   if (!ov.open) return;
+  setLive(false);
   ov.open = false;
   ov.mode = 'hidden';
   input.setOverlayOpen(false);
@@ -381,6 +435,11 @@ function registerIpc() {
   handle('app:open', (tool) => showApp(tool));
   handle('overlay:closed', () => hideNow());
   handle('overlay:mode', function (mode, payload) { return this.fromApp ? overlayFromApp(mode, payload || {}) : openOverlay(mode, payload || {}); });
+  // the renderer says when the reader is (or stops being) the view in front
+  handle('reader:live', (on) => {
+    if (on && ov.open && ov.mode !== 'screenText') ov.mode = 'reader';
+    setLive(on && ov.open && ov.mode === 'reader');
+  });
   handle('overlay:state', () => ({ open: ov.open, mode: ov.mode }));
   handle('reader:text', (join) => (ov.reader ? (join === false ? ov.reader.lines.map((l) => l.text).join('\n') : joinText(ov.reader.lines, settings.get('readerJoinLines'))) : ''));
 
@@ -489,7 +548,7 @@ settings.on('change', (p) => {
   if (p.hotkeys) { input.applyHotkeys(); buildTray(); }
   if (p.controller) input.applyController();
   if ('dictDir' in p || 'includeNames' in p) openDict();
-  if ('hideFromCapture' in p && win) win.setContentProtection(!!settings.get('hideFromCapture'));
+  if ('hideFromCapture' in p && win) win.setContentProtection(live.on || !!settings.get('hideFromCapture'));
   if ('launchAtLogin' in p) app.setLoginItemSettings({ openAtLogin: !!settings.get('launchAtLogin'), args: ['--hidden'] });
   if ('theme' in p) syncNativeTheme();
   sendAll('settings:changed', settings.all());

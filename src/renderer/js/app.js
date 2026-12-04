@@ -2,7 +2,7 @@
 import { html, render, store, setStore, useStore, call, api, handlers, animMs, useEffect, cls, IS_APP } from './lib.js';
 import { applyTheme } from './themes.js';
 import { move, markKeyboard, keepsArrow, nudgeRange, activeScope, focusFirst } from './nav.js';
-import { Reader } from './reader.js';
+import { Reader, applyReaderUpdate, firstSelectable } from './reader.js';
 import { Dashboard } from './dashboard.js';
 import { Toasts, Spinner } from './components.js';
 import { t } from './i18n.js';
@@ -30,6 +30,9 @@ api.onOverlayOpen((d) => {
 
 api.onOverlayBusy(() => setStore({ busy: true }));
 
+// live screen reader: new text was read while the reader is open
+api.onReaderUpdate((r) => { if (store.open && !store.closing) applyReaderUpdate(r); });
+
 api.onOverlayClose(() => {
   setStore({ closing: true });
   closeTimer = setTimeout(() => {
@@ -41,11 +44,6 @@ api.onOverlayClose(() => {
 api.onSettings((s) => { setStore({ settings: s }); applyTheme(s); });
 api.onPad((p) => setStore({ pads: { ...store.pads, [p.pad]: p.connected } }));
 
-function firstSelectable(reader) {
-  let i = 0;
-  for (const l of reader?.lines || []) for (const tk of l.tokens) { if (tk.entryId || tk.name) return i; i++; }
-  return 0;
-}
 
 export function closeOverlay() { call('overlay:close'); }
 
@@ -102,13 +100,12 @@ function Backdrop() {
   const s = store.settings;
   const reader = store.view === 'reader' || store.view === 'mini';
   const half = store.view === 'half';
-  const freeze = reader && s.freezeFrame && store.capture;
   const blur = !reader && !half && s.backdrop === 'blur' && store.capture;
   // the half panel keeps the game visible: only a light dim behind it
   const dim = reader ? (store.view === 'mini' ? Math.max(s.readerDim, s.backdrop === 'none' ? 0.15 : s.dimAmount * 0.7) : s.readerDim)
     : s.backdrop === 'none' ? 0 : half ? s.dimAmount * 0.4 : s.dimAmount;
   return html`<div class="backdrop">
-    ${(freeze || blur) && html`<img class="frame" src=${store.capture} style=${{ filter: blur ? `blur(${s.blurAmount}px)` : 'none', transform: blur ? 'scale(1.04)' : 'none' }} />`}
+    ${blur && html`<img class="frame" src=${store.capture} style=${{ filter: blur ? `blur(${s.blurAmount}px)` : 'none', transform: blur ? 'scale(1.04)' : 'none' }} />`}
     <div class="dim" style=${{ background: `rgba(0,0,0,${dim})` }}></div>
   </div>`;
 }

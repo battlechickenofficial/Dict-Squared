@@ -249,7 +249,8 @@ function ReaderSec() {
       options=${(langs.length ? langs : ['ja']).map((l) => [l, l === 'ja' ? '日本語' : l])} />
     ${langs.length && !langs.includes('ja') ? html`<p class="warn">${tt('Japanese OCR is not installed in Windows: Settings → Time & language → Language & region → add Japanese (with "Optical character recognition").', 'WindowsにJapanese OCRがありません。設定 → 時刻と言語 → 言語 → 日本語を追加してください。')}</p>` : null}
     <${Slider} label=${lh('ocrScale')} desc=${tt('Higher reads small text better but is slower', '大きいほど小さい文字を読めますが遅くなります')} min=${1} max=${3} step=${0.25} value=${s.ocrScale} fmt=${(v) => v + '×'} onChange=${set('ocrScale')} />
-    <${Toggle} label=${lh('freezeFrame')} desc=${tt('Shows the captured picture so text stays still even if the game keeps moving.', 'ゲームが動いても文字の位置がずれません。')} value=${s.freezeFrame} onChange=${set('freezeFrame')} />
+    <${Segmented} label=${lh('readerRefreshMs')} desc=${tt('The reader keeps reading the screen while it is open, so the game can keep moving. Faster follows the game more closely but uses more CPU. Nothing is read again while the screen stays still.', '開いている間、画面を読み続けます。速いほどゲームに追従しますがCPUを使います。画面が動かないときは読み直しません。')}
+      value=${s.readerRefreshMs} onChange=${set('readerRefreshMs')} options=${[[500, '0.5 s'], [1000, '1 s'], [2000, '2 s'], [4000, '4 s']]} />
     <${Toggle} label=${lh('readerHoverSelect')} value=${s.readerHoverSelect} onChange=${set('readerHoverSelect')} />
     <${Toggle} label=${lh('readerShowTokens')} value=${s.readerShowTokens} onChange=${set('readerShowTokens')} />
     <${Toggle} label=${lh('readerShowFurigana')} value=${s.readerShowFurigana} onChange=${set('readerShowFurigana')} />
@@ -383,7 +384,7 @@ const BODIES = { general: General, input: InputSec, appearance: Appearance, layo
 const RESET_KEYS = {
   general: ['uiLanguage', 'buttonHints', 'startHidden', 'restoreFocus', 'overlayDisplay'], input: ['hotkeys', 'controller'],
   appearance: ['theme', 'themeCustom', 'fontFamily', 'fontScale', 'radius', 'panelOpacity', 'backdrop', 'dimAmount', 'blurAmount', 'readerDim', 'backgroundTint', 'animations', 'animationStyle'],
-  layout: ['layout'], reader: ['ocrLanguage', 'ocrScale', 'freezeFrame', 'hideFromCapture', 'readerShowFurigana', 'readerAutoCopy', 'readerHoverSelect', 'readerShowTokens'],
+  layout: ['layout'], reader: ['ocrLanguage', 'ocrScale', 'readerRefreshMs', 'hideFromCapture', 'readerShowFurigana', 'readerAutoCopy', 'readerHoverSelect', 'readerShowTokens'],
   dictionary: ['includeNames', 'sentenceCount', 'showRomaji', 'historyEnabled'], translator: ['translateEngine', 'translateAuto'],
   ai: ['aiSystemPrompt', 'aiAnswerLanguage', 'aiAnswerLength', 'aiTemperature', 'aiUseDictionary', 'aiThink', 'aiKeepAlive'],
 };

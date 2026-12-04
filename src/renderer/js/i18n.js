@@ -32,7 +32,7 @@ const S = {
   strokes: ['strokes', '画'], grade: ['grade', '学年'], wordsWith: ['Words with this kanji', 'この漢字を含む単語'],
   results: ['results', '件'], conjugated: ['Conjugation', '活用'],
   // reader
-  readerHelp: ['←→ word · ↑↓ line · Enter dictionary · K deck · C copy · R rescan · Esc close', '←→ 単語 · ↑↓ 行 · Enter 辞書 · K デッキ · C コピー · R 再読込 · Esc 閉じる'],
+  readerHelp: ['←→ word · ↑↓ line · Enter dictionary · K deck · C copy · Esc close', '←→ 単語 · ↑↓ 行 · Enter 辞書 · K デッキ · C コピー · Esc 閉じる'],
   readerPadHelp: ['D-pad move · A dictionary · Y deck · X copy · RS pointer · B close', '十字キー 移動 · A 辞書 · Y デッキ · X コピー · Rスティック ポインタ · B 閉じる'],
   noText: ['No text found on screen', '画面に文字が見つかりませんでした'], reading: ['Reading the screen…', '画面を読み取り中…'],
   noEntry: ['Not in the dictionary', '辞書にありません'],
@@ -89,7 +89,7 @@ const S = {
   popupPosition: ['Word popup position', 'ポップアップの位置'], popAuto: ['Auto', '自動'], popAbove: ['Above the word', '単語の上'], popBelow: ['Below the word', '単語の下'],
   popupWidth: ['Popup width', 'ポップアップの幅'], popupMeanings: ['Meanings shown in the popup', 'ポップアップの意味の数'], highlightStyle: ['Highlight style', 'ハイライトの種類'],
   hlBox: ['Box', '枠'], hlUnderline: ['Underline', '下線'], hlGlow: ['Glow', '光'],
-  ocrLanguage: ['Text language on screen', '画面の言語'], ocrScale: ['OCR upscale (small text)', 'OCR拡大（小さい文字用）'], freezeFrame: ['Freeze the screen while reading', '読み取り中は画面を固定'],
+  ocrLanguage: ['Text language on screen', '画面の言語'], ocrScale: ['OCR upscale (small text)', 'OCR拡大（小さい文字用）'], readerRefreshMs: ['Read the screen again every', '画面の読み直し間隔'],
   hideFromCapture: ['Hide the overlay from screenshots and streams', 'スクショ・配信にオーバーレイを映さない'], readerShowFurigana: ['Furigana in the popup', 'ポップアップにふりがな'],
   readerAutoCopy: ['Copy each selected word', '選択した単語を自動コピー'], readerHoverSelect: ['Select the word under the mouse', 'マウスの下の単語を選択'], readerShowTokens: ['Outline every word', 'すべての単語に枠'],
   dictDir: ['Dictionary folder', '辞書フォルダ'], includeNames: ['Include names (JMnedict)', '人名・地名を含める'], sentenceCount: ['Example sentences per search', '検索ごとの例文数'],

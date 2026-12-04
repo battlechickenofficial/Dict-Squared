@@ -176,6 +176,14 @@ static class Ocr
         double scale = r["scale"]?.GetValue<double>() ?? 1.0;
         var engine = Engine(lang);
         using var shot = Capture.Grab(x, y, w, h);
+        // live reading: a tiny greyscale thumbnail tells whether anything changed since the last read
+        string sig = null;
+        if (r["sig"]?.GetValue<bool>() == true)
+        {
+            sig = Signature(shot);
+            var prev = r["prevSig"]?.GetValue<string>();
+            if (prev != null && Same(prev, sig)) return new JsonObject { ["same"] = true, ["sig"] = sig, ["ms"] = sw.ElapsedMilliseconds };
+        }
         var save = r["savePath"]?.GetValue<string>();
         if (!string.IsNullOrEmpty(save)) Capture.SaveJpeg(shot, save);
 
@@ -219,7 +227,48 @@ static class Ocr
             ["angle"] = res.TextAngle ?? 0,
             ["w"] = w, ["h"] = h,
             ["ms"] = sw.ElapsedMilliseconds, ["captureMs"] = tCap,
+            ["sig"] = sig,
         };
+    }
+
+    const int SigW = 128, SigH = 72;
+
+    /** Average brightness of a 128×72 grid over the frame, base64. Small enough to compare every tick. */
+    static string Signature(Bitmap bmp)
+    {
+        var data = bmp.LockBits(new Rectangle(0, 0, bmp.Width, bmp.Height), ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
+        try
+        {
+            var row = new byte[data.Stride];
+            var sum = new long[SigW * SigH];
+            var cnt = new int[SigW * SigH];
+            for (int y = 0; y < bmp.Height; y += 2)
+            {
+                Marshal.Copy(data.Scan0 + y * data.Stride, row, 0, data.Stride);
+                int cy = y * SigH / bmp.Height;
+                for (int x = 0; x < bmp.Width; x += 2)
+                {
+                    int i = x * 4, c = cy * SigW + x * SigW / bmp.Width;
+                    sum[c] += (row[i] * 29 + row[i + 1] * 150 + row[i + 2] * 77) >> 8;
+                    cnt[c]++;
+                }
+            }
+            var o = new byte[SigW * SigH];
+            for (int i = 0; i < o.Length; i++) o[i] = (byte)(cnt[i] > 0 ? sum[i] / cnt[i] : 0);
+            return Convert.ToBase64String(o);
+        }
+        finally { bmp.UnlockBits(data); }
+    }
+
+    /** True when no cell changed by more than a hair (a still frame compares exactly equal). */
+    static bool Same(string a, string b)
+    {
+        if (a == b) return true;
+        byte[] x, y;
+        try { x = Convert.FromBase64String(a); y = Convert.FromBase64String(b); } catch { return false; }
+        if (x.Length != y.Length) return false;
+        for (int i = 0; i < x.Length; i++) if (Math.Abs(x[i] - y[i]) > 2) return false;
+        return true;
     }
 }
 

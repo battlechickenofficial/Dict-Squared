@@ -79,7 +79,7 @@ const DEFAULTS = {
   // ---- screen reader / OCR
   ocrLanguage: 'ja',
   ocrScale: 1.5,                  // upscale before OCR (small game text reads much better)
-  freezeFrame: true,              // show the captured frame while reading (text stays put)
+  readerRefreshMs: 1000,          // the reader re-reads the screen this often while open (skipped while nothing changes)
   hideFromCapture: false,         // exclude the overlay from screenshots / streams
   readerShowFurigana: true,
   readerAutoCopy: false,          // copy each selected word to the clipboard
